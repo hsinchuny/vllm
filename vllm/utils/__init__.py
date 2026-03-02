@@ -3373,6 +3373,12 @@ def has_deep_gemm() -> bool:
     return _has_module("deep_gemm")
 
 
+def has_nccl() -> bool:
+    """Whether the optional `nccl` package is available."""
+
+    return _has_module("nccl_ep")
+
+
 def has_triton_kernels() -> bool:
     """Whether the optional `triton_kernels` package is available."""
 

@@ -593,6 +593,16 @@ class FusedMoEParallelConfig:
         return (self.use_all2all_kernels
                 and envs.VLLM_ALL2ALL_BACKEND == "deepep_low_latency")
 
+    @property
+    def use_nccl_ht_kernels(self):
+        return (self.use_all2all_kernels
+                and envs.VLLM_ALL2ALL_BACKEND == "nccl_high_throughput")
+
+    @property
+    def use_nccl_ll_kernels(self):
+        return (self.use_all2all_kernels
+                and envs.VLLM_ALL2ALL_BACKEND == "nccl_low_latency")
+
     @staticmethod
     def make(tp_size_: int, dp_size_: int,
              vllm_parallel_config: ParallelConfig) -> "FusedMoEParallelConfig":
@@ -768,6 +778,14 @@ class FusedMoEConfig:
     @property
     def use_deepep_ll_kernels(self):
         return self.moe_parallel_config.use_deepep_ll_kernels
+
+    @property
+    def use_nccl_ht_kernels(self):
+        return self.moe_parallel_config.use_nccl_ht_kernels
+
+    @property
+    def use_nccl_ll_kernels(self):
+        return self.moe_parallel_config.use_nccl_ll_kernels
 
     @property
     def use_flashinfer_cutlass_kernels(self):

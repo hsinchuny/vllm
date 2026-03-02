@@ -99,6 +99,10 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 from .all2all import DeepEPLLAll2AllManager
                 self.all2all_manager = DeepEPLLAll2AllManager(self.cpu_group)
                 logger.info("Using DeepEP Low-Latency all2all manager.")
+            elif all2all_backend == "nccl_high_throughput" or all2all_backend == "nccl_low_latency":
+                from .all2all import NCCLAll2AllManager
+                self.all2all_manager = NCCLAll2AllManager(self.cpu_group)
+                logger.info(f"Using {all2all_backend} all2all manager.")
             else:
                 raise ValueError(f"Unknown all2all backend: {all2all_backend}")
 

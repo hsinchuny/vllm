@@ -37,8 +37,8 @@ from vllm.model_executor.layers.quantization.base_config import (
 from vllm.model_executor.utils import set_weight_attrs
 from vllm.platforms import current_platform
 from vllm.platforms.interface import CpuArchEnum
-from vllm.utils import (cdiv, direct_register_custom_op, has_deep_ep, has_pplx,
-                        round_up)
+from vllm.utils import (cdiv, direct_register_custom_op, has_deep_ep, has_nccl,
+                        has_pplx, round_up)
 from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 
 if current_platform.is_cuda_alike():
@@ -51,6 +51,10 @@ if current_platform.is_cuda_alike():
         from .deepep_ht_prepare_finalize import DeepEPHTPrepareAndFinalize
         from .deepep_ll_prepare_finalize import (DEEPEP_QUANT_BLOCK_SHAPE,
                                                  DeepEPLLPrepareAndFinalize)
+    if has_nccl():
+        from .nccl_ht_prepare_finalize import NCCLHTPrepareAndFinalize
+        from .nccl_ll_prepare_finalize import (NCCL_QUANT_BLOCK_SHAPE,
+                                               NCCLLLPrepareAndFinalize)
 else:
     fused_experts = None  # type: ignore
     FusedMoEPermuteExpertsUnpermute = None  # type: ignore
@@ -194,6 +198,54 @@ class FusedMoEMethodBase(QuantizeMethodBase):
                 use_fp8_dispatch=use_fp8_dispatch,
             )
 
+        elif moe.use_nccl_ht_kernels:
+            assert moe.dp_size == all2all_manager.dp_world_size
+            assert quant_config is not None
+            all_to_all_args = dict(
+                num_global_experts=moe.num_experts,
+                token_hidden_size=moe.hidden_dim,
+                max_num_tokens_per_dp_rank=moe.max_num_tokens,   
+                num_dispatchers=all2all_manager.world_size,
+                in_dtype=moe.in_dtype,
+                algorithm="high_throughput",
+                num_local_experts=moe.num_experts // all2all_manager.world_size,
+            )
+            handle = all2all_manager.get_handle(**all_to_all_args)
+            
+            # HT don't have fp8 dispatch.
+            prepare_finalize = NCCLHTPrepareAndFinalize(
+                communicator=handle,
+                num_dispatchers=all2all_manager.world_size,
+                num_local_experts=moe.num_local_experts,
+            )
+
+        elif moe.use_nccl_ll_kernels:
+            assert moe.dp_size == all2all_manager.dp_world_size
+            assert quant_config is not None
+            all_to_all_args = dict(
+                num_global_experts=moe.num_experts,
+                token_hidden_size=moe.hidden_dim,
+                max_num_tokens_per_dp_rank=moe.max_num_tokens,
+                num_dispatchers=all2all_manager.world_size,
+                in_dtype=moe.in_dtype,
+                algorithm="low_latency",
+                num_local_experts=moe.num_experts // all2all_manager.world_size,  
+            )
+            handle = all2all_manager.get_handle(**all_to_all_args)
+
+            use_fp8_dispatch = (
+                quant_config.quant_dtype == current_platform.fp8_dtype()
+                and quant_config.block_shape == NCCL_QUANT_BLOCK_SHAPE)
+
+            prepare_finalize = NCCLLLPrepareAndFinalize(
+                handle,
+                max_tokens_per_rank=moe.max_num_tokens,
+                num_dispatchers=all2all_manager.world_size,
+                use_fp8_dispatch=use_fp8_dispatch,
+            )
+        else:
+            pass  # prepare_finalize remains None
+
         return prepare_finalize
 
     def maybe_make_prepare_finalize(
@@ -229,6 +281,9 @@ class FusedMoEMethodBase(QuantizeMethodBase):
                 experts,
                 layer.shared_experts,
             )
+        else:
+            pass
+
 
     def select_gemm_impl(
         self,
@@ -1027,6 +1082,7 @@ class FusedMoE(CustomOp):
         # Does it really need a batched buffer?
         if (self.moe_parallel_config.use_pplx_kernels
                 or self.moe_parallel_config.use_deepep_ll_kernels
+                or self.moe_parallel_config.use_nccl_ll_kernels
                 or self.moe_config.use_flashinfer_cutlass_kernels):
             if vllm_config.parallel_config.enable_dbo:
                 self.batched_hidden_states = torch.zeros(
@@ -1094,6 +1150,14 @@ class FusedMoE(CustomOp):
     @property
     def use_deepep_ll_kernels(self):
         return self.moe_parallel_config.use_deepep_ll_kernels
+
+    @property
+    def use_nccl_ht_kernels(self):
+        return self.moe_parallel_config.use_nccl_ht_kernels
+
+    @property
+    def use_nccl_ll_kernels(self):
+        return self.moe_parallel_config.use_nccl_ll_kernels
 
     @property
     def use_flashinfer_cutlass_kernels(self):
@@ -1684,7 +1748,8 @@ class FusedMoE(CustomOp):
         early.
         """
         return (self.use_pplx_kernels or self.use_deepep_ht_kernels
-                or self.use_deepep_ll_kernels)
+                or self.use_deepep_ll_kernels or self.use_nccl_ht_kernels
+                or self.use_nccl_ll_kernels)
 
     def maybe_all_reduce_tensor_model_parallel(
             self, final_hidden_states: torch.Tensor):
@@ -1692,7 +1757,8 @@ class FusedMoE(CustomOp):
         The pplx combine kernel reduces across GPU ranks by default.
         """
         if (self.use_pplx_kernels or self.use_deepep_ht_kernels
-                or self.use_deepep_ll_kernels):
+                or self.use_deepep_ll_kernels or self.use_nccl_ht_kernels
+                or self.use_nccl_ll_kernels):
             return final_hidden_states
         else:
             return tensor_model_parallel_all_reduce(final_hidden_states)
@@ -1879,12 +1945,14 @@ class FusedMoE(CustomOp):
 
         if (self.moe_parallel_config.use_pplx_kernels
                 or self.moe_parallel_config.use_deepep_ll_kernels
+                or self.moe_parallel_config.use_nccl_ll_kernels
                 or _use_flashinfer_cutlass_kernels):
             return self.forward_impl_chunked(hidden_states, router_logits)
 
         do_naive_dispatch_combine: bool = (
             self.dp_size > 1
             and not self.moe_parallel_config.use_deepep_ht_kernels
+            and not self.moe_parallel_config.use_nccl_ht_kernels
             and not self.moe_config.use_flashinfer_cutlass_kernels)
 
         # If there are shared experts but we are not using a modular kernel, the
@@ -2066,3 +2134,4 @@ direct_register_custom_op(
 # Mark the FusedMoE weight_loader as supporting MoE-specific parameters
 # to avoid expensive runtime reflection in model loading code
 FusedMoE.weight_loader.supports_moe_loading = True  # type: ignore[attr-defined]
+

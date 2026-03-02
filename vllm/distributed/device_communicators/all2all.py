@@ -7,7 +7,7 @@ import torch.distributed as dist
 
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
-from vllm.utils import has_deep_ep, has_pplx
+from vllm.utils import has_deep_ep, has_pplx, has_nccl
 
 from .base_device_communicator import All2AllManagerBase, Cache
 
@@ -252,3 +252,116 @@ class DeepEPLLAll2AllManager(DeepEPAll2AllManagerBase):
         handle: deep_ep.Buffer = self.handle_cache.get_or_create(
             buffer_kwargs, deep_ep.Buffer)
         return handle
+
+
+class NCCLAll2AllManagerBase(All2AllManagerBase):
+    """
+    All2All communication based on NCCL High-Throughput kernels.
+    """
+
+    def __init__(self, cpu_group):
+        assert has_nccl(
+        ), "NCCL not found. Please install NCCL-EP."  
+        super().__init__(cpu_group)
+        self.handle_cache = Cache()
+        self.num_sms = 20
+
+    def get_handle(self, kwargs):
+        raise NotImplementedError
+
+    def dispatch(self, hidden_states: torch.Tensor,
+                 router_logits: torch.Tensor):
+        raise NotImplementedError
+
+    def combine(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        raise NotImplementedError
+
+    def destroy(self):
+        pass
+
+class NCCLAll2AllManager(NCCLAll2AllManagerBase):
+    """
+    All2All communication based on NCCL kernels. Both HT and LL are supported.
+    """
+    def __init__(self, cpu_group):
+        super().__init__(cpu_group)
+
+    def get_handle(self, 
+        num_global_experts: int,
+        token_hidden_size: int,
+        max_num_tokens_per_dp_rank: int,
+        num_dispatchers: int,
+        in_dtype: torch.dtype,
+        algorithm: str,
+        num_local_experts: int,  
+    ):
+        from vllm.distributed.device_communicators.buffer import NCCLEPBuffer
+        from nccl_ep import ncclEpAlgorithm_t
+
+        dtype_size_map = {
+            torch.bfloat16: 2,
+            torch.float16: 2,
+            torch.float32: 4,
+            torch.float64: 8,
+            torch.int8: 1,
+            torch.uint8: 1,
+        }
+        token_size_bytes = token_hidden_size * dtype_size_map.get(in_dtype, 2)
+
+        if algorithm == "high_throughput":
+            algo_id = ncclEpAlgorithm_t.NCCL_EP_ALGO_HIGH_THROUGHPUT
+        elif algorithm == "low_latency":
+            algo_id = ncclEpAlgorithm_t.NCCL_EP_ALGO_LOW_LATENCY
+        else:
+            raise ValueError(f"Invalid algorithm: {algorithm}")
+
+        communicator_kwargs = dict(
+            group=self.cpu_group,
+            num_experts=num_global_experts,
+            hidden_dim=token_hidden_size,
+            max_tokens_per_rank=max_num_tokens_per_dp_rank,
+            num_dispatchers=num_dispatchers,
+            token_size_bytes=token_size_bytes,
+            algo_id=algo_id,
+            nvl_buffer_size=0,
+            rdma_buffer_size=0,
+            num_qp_per_rank=0,
+            num_channels=0,
+            use_pytorch_allocator=True,
+        )
+
+        def create_communicator(**ckwargs):
+            group = ckwargs.pop('group')
+            num_experts = ckwargs.pop('num_experts')
+            hidden_dim = ckwargs.pop('hidden_dim')
+            max_tokens_per_rank = ckwargs.pop('max_tokens_per_rank')
+            num_dispatchers = ckwargs.pop('num_dispatchers')
+            token_size_bytes = ckwargs.pop('token_size_bytes')
+            algo_id = ckwargs.pop('algo_id')
+            nvl_buffer_size = ckwargs.pop('nvl_buffer_size')
+            rdma_buffer_size = ckwargs.pop('rdma_buffer_size')
+            num_qp_per_rank = ckwargs.pop('num_qp_per_rank')
+            num_channels = ckwargs.pop('num_channels')
+            use_pytorch_allocator = ckwargs.pop('use_pytorch_allocator', True)
+
+            return NCCLEPBuffer(
+                group=group,
+                num_experts=num_experts,
+                hidden_dim=hidden_dim,
+                max_tokens_per_rank=max_tokens_per_rank,
+                num_dispatchers=num_dispatchers,
+                token_size_bytes=token_size_bytes,
+                algorithm=algo_id,
+                nvl_buffer_size=nvl_buffer_size,
+                rdma_buffer_size=rdma_buffer_size,
+                num_qp_per_rank=num_qp_per_rank,
+                num_channels=num_channels,
+                use_pytorch_allocator=use_pytorch_allocator,
+            )
+
+        handle: NCCLEPBuffer = self.handle_cache.get_or_create(
+            communicator_kwargs, create_communicator
+        )
+        return handle
+
+
